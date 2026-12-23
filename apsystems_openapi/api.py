@@ -2,7 +2,12 @@ import base64, hmac, hashlib, time, uuid, aiohttp, logging, json
 
 try:
     # Normal Home Assistant package import.
-    from .const import API_LIMIT_CODES, API_LIMIT_CODE_MESSAGES
+    from .const import (
+        API_LIMIT_CODES,
+        API_LIMIT_CODE_MESSAGES,
+        API_LIMIT_PAUSE_S,
+        API_LIMIT_PAUSE_DEFAULT_S,
+    )
 except ImportError:
     # Fallback for the test harness, which loads api.py standalone (no package
     # context) via importlib and therefore can't resolve a relative import.
@@ -16,6 +21,8 @@ except ImportError:
     _spec.loader.exec_module(_const)
     API_LIMIT_CODES = _const.API_LIMIT_CODES
     API_LIMIT_CODE_MESSAGES = _const.API_LIMIT_CODE_MESSAGES
+    API_LIMIT_PAUSE_S = _const.API_LIMIT_PAUSE_S
+    API_LIMIT_PAUSE_DEFAULT_S = _const.API_LIMIT_PAUSE_DEFAULT_S
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,11 +34,15 @@ class APSRateLimitError(Exception):
     2005 = monthly account quota exceeded, 7001/7002/7003 = server rate limit),
     so this condition is otherwise silently swallowed by callers that only
     inspect ``code == 0``.
+
+    ``paused`` is True when no request was sent at all, because an earlier one
+    hit the limit and the pause that followed is still running.
     """
 
-    def __init__(self, code: int, path: str):
+    def __init__(self, code: int, path: str, paused: bool = False):
         self.code = code
         self.path = path
+        self.paused = paused
         reason = API_LIMIT_CODE_MESSAGES.get(code, "access limit exceeded")
         super().__init__(f"APsystems API {reason} (code {code}) on {path}")
 
@@ -65,12 +76,20 @@ class APSClient:
         # Optional callable(path) invoked once per request, before it is sent —
         # every request counts against the monthly quota, failed ones included.
         self.on_call = None
+        # Set when the API reports a limit: no request is sent before
+        # paused_until (epoch seconds). on_limit is an optional callable()
+        # invoked when that happens, so the caller can persist the pause.
+        self.paused_until = 0.0
+        self.pause_code = None
+        self.on_limit = None
 
     async def close(self):
         if self._owns_session and self._session and not self._session.closed:
             await self._session.close()
 
     async def _get(self, path: str, params: dict | None = None):
+        if time.time() < self.paused_until:
+            raise APSRateLimitError(self.pause_code, path, paused=True)
         url = self.base_url + path
         headers, s2s = _build_signature(self.app_id, self.app_secret, path, "GET")
         # Helpful debug line:
@@ -90,13 +109,12 @@ class APSClient:
             data = json.loads(txt)
             code = data.get("code") if isinstance(data, dict) else None
             if code in API_LIMIT_CODES:
-                reason = API_LIMIT_CODE_MESSAGES.get(code, "access limit exceeded")
-                _LOGGER.error(
-                    "APsystems API %s (code %s) on %s — no further data will be "
-                    "fetched until the limit resets. Increase the scan interval "
-                    "to stay under the 1000 calls/month quota.",
-                    reason, code, path,
+                self.pause_code = code
+                self.paused_until = time.time() + API_LIMIT_PAUSE_S.get(
+                    code, API_LIMIT_PAUSE_DEFAULT_S
                 )
+                if self.on_limit is not None:
+                    self.on_limit()
                 raise APSRateLimitError(code, path)
             return data
 

@@ -61,6 +61,13 @@ API_LIMIT_CODE_MESSAGES = {
     7003: "the system is busy, please retry later",
 }
 
+# How long to send nothing after one of these codes.  2005 is the monthly quota:
+# the date APsystems resets it is undocumented, so probe a few times a day rather
+# than guess.  The others are short-lived server limits; 30 minutes keeps the
+# pause clear of the next hourly poll.
+API_LIMIT_PAUSE_S = {2005: 6 * 3600}
+API_LIMIT_PAUSE_DEFAULT_S = 30 * 60
+
 # ── Automatic scan-interval calculation ────────────────────────────────────
 # Bounds for the coordinator update interval (seconds).
 MIN_SCAN_INTERVAL = 1800   # 30 min — API floor enforced by config_flow
@@ -76,6 +83,13 @@ STORAGE_CALLS_PER_DAY = 2
 # (1 call each), within what the month's budget leaves after projecting the
 # remaining days' scheduled calls.
 BACKFILL_DAYS = 60
+
+# When the 00:30 fetch does not get the previous day, retry this often, up to
+# this many times.  A day still missing after that is picked up by the following
+# nights' fetches, for as long as it is within CATCHUP_DAYS.
+STORAGE_RETRY_S = 3600
+STORAGE_RETRY_MAX = 6
+CATCHUP_DAYS = 7
 
 # Optional hourly /storage/latest poll (option poll_storage_hourly): one call
 # at STORAGE_POLL_MINUTE past every hour, round the clock — 24 a day, ~744 in a

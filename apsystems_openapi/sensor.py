@@ -15,6 +15,7 @@ from homeassistant.const import (
     UnitOfFrequency,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -27,6 +28,10 @@ import logging
 from .const import DOMAIN, MONTHLY_API_QUOTA, STORAGE_POLL_MONTHLY_CAP
 
 _LOGGER = logging.getLogger(__name__)
+
+# Home Assistant drops via_device in 2027.8 in favour of via_device_id; versions
+# from before that change only know via_device.
+HAS_VIA_DEVICE_ID = "via_device_id" in DeviceInfo.__annotations__
 
 
 def _safe_float(v):
@@ -120,6 +125,14 @@ class APSBaseEntity(CoordinatorEntity, SensorEntity):
             "manufacturer": "APsystems",
             "name": f"APsystems {self._sid}",
         }
+
+    @property
+    def _via_system(self) -> dict:
+        """The device_info entry linking a device to the system device."""
+        if not HAS_VIA_DEVICE_ID:
+            return {"via_device": (DOMAIN, self._sid)}
+        store = self.hass.data[DOMAIN][self.coordinator.config_entry.entry_id]
+        return {"via_device_id": store["system_device_id"]}
 
 
 class APSLifetimeEnergySensor(APSBaseEntity, RestoreEntity):
@@ -232,9 +245,10 @@ class APSTodayEnergySensor(APSBaseEntity, RestoreEntity):
                 except (TypeError, ValueError):
                     pass
 
-            # Fallback to summary "today" field
+            # Fallback to summary "today" field, unless the cached summary is
+            # still yesterday's (it is only fetched near sunset)
             summary = _safe_dict(data.get("summary"))
-            if summary.get("code") == 0:
+            if data.get("summary_date") == today and summary.get("code") == 0:
                 payload = _safe_dict(summary.get("data"))
                 today_val = _safe_float(payload.get("today"))
                 if today_val is not None and today_val > 0:
@@ -284,7 +298,7 @@ class APSInverterPowerSensor(APSBaseEntity):
             "manufacturer": "APsystems",
             "name": f"Inverter {self._uid}",
             "model": self._inv_type,
-            "via_device": (DOMAIN, self._sid),
+            **self._via_system,
         }
 
     # -- helpers --
@@ -365,7 +379,7 @@ class _APSInverterFieldSensor(APSBaseEntity):
             "manufacturer": "APsystems",
             "name": f"Inverter {self._uid}",
             "model": self._inv_type,
-            "via_device": (DOMAIN, self._sid),
+            **self._via_system,
         }
 
     @property
@@ -520,7 +534,7 @@ class _APSStorageEntity(APSBaseEntity):
             "manufacturer": "APsystems",
             "name": "Battery",
             "model": "Storage",
-            "via_device": (DOMAIN, self._sid),
+            **self._via_system,
         }
 
 

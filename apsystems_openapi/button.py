@@ -109,7 +109,7 @@ class APSRefreshStorageButton(_APSButtonBase):
     Storage data is otherwise fetched daily at 00:30 (and the battery state
     hourly, if that option is on). Restarts restore it from the on-disk
     archive, so pressing this is only needed before the first archive exists.
-    Costs 2 calls.
+    Costs 2 calls, plus one for each day of the last week still missing.
     """
 
     _attr_name = "Refresh Storage Data"

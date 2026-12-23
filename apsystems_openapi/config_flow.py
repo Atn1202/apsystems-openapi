@@ -60,13 +60,12 @@ class APSOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_init(self, user_input=None):
         if user_input is not None:
-            # Merge options into the config entry data so __init__.py reads them
-            new_data = {**self._entry.data, **user_input}
-            self.hass.config_entries.async_update_entry(self._entry, data=new_data)
-            await self.hass.config_entries.async_reload(self._entry.entry_id)
+            # Saved to entry.options; the update listener in __init__.py then
+            # reloads the entry. Reloading here as well would set it up again,
+            # at the cost of an API call each time.
             return self.async_create_entry(title="", data=user_input)
 
-        current = self._entry.data
+        current = {**self._entry.data, **self._entry.options}
         schema = vol.Schema({
             vol.Optional("auto_scan_interval", default=current.get("auto_scan_interval", True)): bool,
             vol.Optional("scan_interval", default=current.get("scan_interval", 1800)): vol.All(

@@ -71,10 +71,14 @@ def read_period(base: str, eid: str, level: str, data_date: str):
     return data if isinstance(data, dict) else None
 
 
-def read_all_periods(base: str, eid: str, level: str) -> list[tuple[str, dict]]:
-    """Every readable archived day for a level, oldest first."""
+def read_all_periods(base: str, eid: str, level: str,
+                     since: str = "") -> list[tuple[str, dict]]:
+    """Every readable archived day for a level, oldest first, starting at
+    ``since`` (YYYY-MM-DD) when given."""
     days = []
     for data_date in list_period_dates(base, eid, level):
+        if data_date < since:
+            continue
         data = read_period(base, eid, level, data_date)
         if data is not None:
             days.append((data_date, data))

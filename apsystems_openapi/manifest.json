@@ -1,7 +1,7 @@
 {
   "domain": "apsystems_openapi",
   "name": "APsystems OpenAPI",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "config_flow": true,
   "documentation": "https://github.com/emlynmac/apsystems-openapi",
   "codeowners": [

@@ -216,6 +216,13 @@ A self-contained unit test for the JSON content-type handling (no credentials or
 $ python3 apsystems_test_apps/test_json_mimetype.py
 ```
 
+The tests in `tests/` run the integration inside a real Home Assistant core against a fake API (Python 3.14, no credentials needed):
+
+```
+$ pip install -r tests/requirements.txt
+$ pytest tests
+```
+
 ## Credits
 
 Based on the official [APsystems OpenAPI User Manual](https://file.apsystemsema.com:8083/apsystems/resource/openapi/Apsystems_OpenAPI_User_Manual_End_User_EN.pdf).

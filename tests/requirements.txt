@@ -1,0 +1,4 @@
+pytest-homeassistant-custom-component
+sqlalchemy
+fnv-hash-fast
+psutil-home-assistant

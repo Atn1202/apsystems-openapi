@@ -10,7 +10,7 @@ from homeassistant.components import persistent_notification
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.helpers import device_registry as dr
-from homeassistant.util.dt import now, as_local, utcnow
+from homeassistant.util.dt import now, as_local, utcnow, utc_from_timestamp
 from homeassistant.helpers.sun import get_astral_event_next, get_astral_event_date
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.storage import Store
@@ -27,6 +27,9 @@ from .const import (
     STORAGE_LATEST_MAX_AGE_HOURLY_S,
     STORAGE_LATEST_MAX_AGE_DAILY_S,
     BACKFILL_DAYS,
+    STORAGE_RETRY_S,
+    STORAGE_RETRY_MAX,
+    CATCHUP_DAYS,
     recommended_scan_interval,
     estimate_monthly_calls,
     storage_calls_per_day,
@@ -41,10 +44,14 @@ _LOGGER = logging.getLogger(__name__)
 
 def _notify_api_limit(hass: HomeAssistant, err: APSRateLimitError) -> None:
     """Log and raise a persistent HA notification when the API limit is hit."""
+    if err.paused:
+        # Reported when the pause began; nothing was sent this time.
+        _LOGGER.info("API calls are paused (code %s); skipped %s", err.code, err.path)
+        return
     reason = API_LIMIT_CODE_MESSAGES.get(err.code, "access limit exceeded")
     _LOGGER.error(
         "APsystems API limit exceeded (code %s: %s) on %s. Pausing API calls "
-        "until the limit resets. Increase the scan interval in the integration "
+        "for a while. Increase the scan interval in the integration "
         "options to stay under the 1000 calls/month quota.",
         err.code, reason, err.path,
     )
@@ -53,7 +60,7 @@ def _notify_api_limit(hass: HomeAssistant, err: APSRateLimitError) -> None:
         title="APsystems: API limit exceeded",
         message=(
             f"The APsystems OpenAPI reported **{reason}** (code {err.code}).\n\n"
-            "Data updates are paused until the limit resets. To avoid hitting "
+            "Data updates are paused and resume automatically. To avoid hitting "
             "the 1000 calls/month quota, increase the **scan interval** via "
             "Settings → Devices & Services → APsystems OpenAPI → Configure."
         ),
@@ -141,7 +148,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         """Hand fresh storage data to the sensors without a coordinator cycle."""
         if coordinator.data is not None:
             coordinator.data.update(_storage_fields())
-            coordinator.async_set_updated_data(coordinator.data)
+            # Not async_set_updated_data: that restarts the coordinator's
+            # interval, and an hourly push would then keep postponing a PV
+            # poll due every hour or more, forever.
+            coordinator.async_update_listeners()
 
     # Every storage payload is archived to disk as it arrives
     # (storage_archive.py): nothing the API returned is thrown away, and a
@@ -168,16 +178,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     # Counted here because the APsystems portal's own counter lags by days.
     # Persisted so a restart does not reset it; it gates the hourly storage
     # poll (STORAGE_POLL_MONTHLY_CAP).
+    # The dict itself is kept in hass.data across reloads: saving is delayed, so
+    # a reload that read the file back would lose the latest calls.
     call_store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.api_calls")
-    call_count = await call_store.async_load() or {}
+    call_counts = hass.data.setdefault(f"{DOMAIN}_call_counts", {})
+    if entry.entry_id not in call_counts:
+        call_counts[entry.entry_id] = await call_store.async_load() or {}
+    call_count = call_counts[entry.entry_id]
     this_month = as_local(now()).strftime("%Y-%m")
     if not call_count:
         # First start with counting: seed with a deliberately high estimate of
         # what this month has already used (2 storage calls a day, plus slack).
-        call_count = {"month": this_month, "calls": 2 * as_local(now()).day + 5,
-                      "estimated": True}
+        call_count.update({"month": this_month, "calls": 2 * as_local(now()).day + 5,
+                           "estimated": True})
     elif call_count.get("month") != this_month:
-        call_count = {"month": this_month, "calls": 0, "estimated": False}
+        call_count.clear()
+        call_count.update({"month": this_month, "calls": 0, "estimated": False})
 
     @callback
     def _count_call(path: str) -> None:
@@ -189,6 +205,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         call_store.async_delay_save(lambda: dict(call_count), 30)
 
     client.on_call = _count_call
+
+    # A pause after an API-limit error is saved with the count, so that neither
+    # a restart nor Home Assistant retrying a failed setup cuts it short.
+    client.paused_until = call_count.get("paused_until", 0.0)
+    client.pause_code = call_count.get("pause_code")
+
+    @callback
+    def _save_pause() -> None:
+        call_count["paused_until"] = client.paused_until
+        call_count["pause_code"] = client.pause_code
+        call_store.async_delay_save(lambda: dict(call_count), 30)
+
+    client.on_limit = _save_pause
+
+    # The last device list the API returned. It stands in for a discovery that
+    # fails at startup: without it, a restart while the API is unreachable came
+    # up with no storage ECU, hence no battery sensors, until the next reload.
+    device_store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.devices")
 
     def update_solar_state():
         """Check if we're currently in solar hours (30 min after sunrise to sunset)."""
@@ -214,7 +248,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             solar_active["is_active"] = 7 <= hour <= 20
 
     async def refresh_inverter_list():
-        """Fetch the inverter list from the API (called by button or first run)."""
+        """Fetch the inverter list from the API (called by button or first run).
+
+        When that fails, keep the list already in use, or on the first run the
+        one saved from an earlier start. Raises UpdateFailed when there is
+        neither: Home Assistant then retries the setup.
+        """
         try:
             inv_resp = await client.get_inverters()
             if isinstance(inv_resp, dict) and inv_resp.get("code") == 0:
@@ -233,6 +272,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 inverter_cache["list"] = parsed
                 inverter_cache["list_fetched_ts"] = _time.time()
                 _LOGGER.info("Discovered %d inverter(s)", len(parsed))
+                if parsed or storage_cache["eid"]:
+                    await device_store.async_save(
+                        {"inverters": parsed, "storage_eid": storage_cache["eid"]}
+                    )
                 return parsed
             else:
                 _LOGGER.warning("Inverter list API error: %s", inv_resp)
@@ -242,7 +285,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             _LOGGER.warning("Error fetching inverter list: %s", exc)
 
         if inverter_cache["list"] is None:
-            inverter_cache["list"] = []
+            known = await device_store.async_load()
+            if not known:
+                raise UpdateFailed("APsystems device list unavailable, and none saved yet")
+            inverter_cache["list"] = known["inverters"]
+            storage_cache["eid"] = known["storage_eid"]
+            _LOGGER.warning("Using the device list saved from an earlier start")
         return inverter_cache["list"]
 
     async def refresh_inverter_energy():
@@ -326,46 +374,98 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                        {"fetched_at": fetched_at, "data": data})
         return data
 
+    async def _fetch_storage_period(day: str) -> dict | None:
+        """One /storage/period call for one day: archive it and return it.
+
+        Returns None when the API has no data for that day or reports an error.
+        Lets APSRateLimitError and transport errors propagate to the caller.
+        """
+        eid = storage_cache["eid"]
+        resp = await client.get_storage_period(eid, day, energy_level="minutely")
+        code = resp.get("code") if isinstance(resp, dict) else None
+        if code == 0 and isinstance(resp.get("data"), dict):
+            await _archive(storage_archive.write_period, eid, "minutely", day,
+                           as_local(now()).isoformat(timespec="seconds"), resp["data"])
+            return resp["data"]
+        if code == 1001:
+            _LOGGER.debug("No storage data for %s (code 1001)", day)
+        else:
+            _LOGGER.warning("Storage period error for %s: %s", day, resp)
+        return None
+
+    # Gap days the API answered without data, so they are not asked for nightly.
+    gaps_tried: set[str] = set()
+
+    async def _recent_gaps(today) -> list[str]:
+        """Days before yesterday missing from the archive, newest first.
+
+        Looks back CATCHUP_DAYS, but not past the first archived day: filling
+        the time before the archive began is the backfill button's job.
+        """
+        try:
+            have = await hass.async_add_executor_job(
+                storage_archive.list_period_dates, archive_base, storage_cache["eid"], "minutely"
+            )
+        except Exception as exc:
+            _LOGGER.warning("Could not read the storage archive: %s", exc)
+            return []
+        recent = [(today - timedelta(days=k)).isoformat() for k in range(2, CATCHUP_DAYS + 1)]
+        return [d for d in recent
+                if have and d > have[0] and d not in have and d not in gaps_tried]
+
     async def refresh_storage(include_latest: bool | None = None):
         """Fetch the previous day's full energy balance, and battery state.
 
         Two calls, or one with the hourly poll on (the poll already supplies
         the latest reading; `include_latest=True`, the refresh button, fetches
-        it regardless). Runs just after midnight so the previous day is
-        complete, including the overnight discharge a pre-midnight fetch would
-        miss. The day is archived and imported as hourly statistics.
+        it regardless), plus one for each recent day an earlier night failed to
+        get. Runs just after midnight so the previous day is complete,
+        including the overnight discharge a pre-midnight fetch would miss. The
+        days are archived and imported as hourly statistics.
         """
         eid = storage_cache["eid"]
         if not eid:
             _LOGGER.debug("No storage-activated ECU found; skipping storage fetch")
             return None
 
+        today = as_local(now()).date()
         if include_latest is None:
-            include_latest = not poll_storage_hourly
+            # A retry does not repeat a reading that already came in today.
+            include_latest = not poll_storage_hourly and (
+                (storage_cache["latest_fetched_at"] or "")[:10] != today.isoformat()
+            )
 
-        yesterday = (as_local(now()).date() - timedelta(days=1)).isoformat()
+        yesterday = (today - timedelta(days=1)).isoformat()
+        fetched: dict[str, dict] = {}
         try:
             if include_latest:
                 await _fetch_storage_latest()
 
-            period = await client.get_storage_period(eid, yesterday, energy_level="minutely")
-            if isinstance(period, dict) and period.get("code") == 0:
-                storage_cache["period"] = period.get("data", {})
-                storage_cache["fetched_date"] = yesterday
-                _LOGGER.info("Storage data fetched for %s", yesterday)
-                await _archive(
-                    storage_archive.write_period, eid, "minutely", yesterday,
-                    as_local(now()).isoformat(timespec="seconds"), storage_cache["period"],
-                )
-                await _import_statistics([(yesterday, storage_cache["period"])])
-            elif isinstance(period, dict) and period.get("code") == 1001:
-                _LOGGER.debug("No storage data yet for %s (code 1001)", yesterday)
-            else:
-                _LOGGER.warning("Storage period error: %s", period)
+            for day in [yesterday, *await _recent_gaps(today)]:
+                if (period := await _fetch_storage_period(day)) is None:
+                    if day != yesterday:
+                        gaps_tried.add(day)
+                    continue
+                fetched[day] = period
+                _LOGGER.info("Storage data fetched for %s", day)
+                if day == yesterday:
+                    storage_cache["period"] = period
+                    storage_cache["fetched_date"] = yesterday
         except APSRateLimitError as exc:
             _notify_api_limit(hass, exc)
         except Exception as exc:
             _LOGGER.warning("Error fetching storage data: %s", exc)
+
+        if fetched:
+            _clear_api_limit_notification(hass)
+            days = fetched
+            if min(fetched) != yesterday:
+                # A filled gap shifts the running total of every later day, so
+                # import from the gap through to the newest archived day.
+                days = dict(await hass.async_add_executor_job(
+                    storage_archive.read_all_periods, archive_base, eid, "minutely", min(fetched)
+                )) | fetched
+            await _import_statistics(sorted(days.items()))
 
         _push_storage_update()
         return storage_cache["latest"]
@@ -419,21 +519,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         fetched = 0
         for day in missing:
             try:
-                resp = await client.get_storage_period(eid, day, energy_level="minutely")
+                if await _fetch_storage_period(day) is not None:
+                    fetched += 1
             except APSRateLimitError as exc:
                 _notify_api_limit(hass, exc)
                 break
             except Exception as exc:
                 _LOGGER.warning("Backfill: %s failed: %s", day, exc)
-                continue
-            if isinstance(resp, dict) and resp.get("code") == 0 and isinstance(resp.get("data"), dict):
-                await _archive(storage_archive.write_period, eid, "minutely", day,
-                               as_local(now()).isoformat(timespec="seconds"), resp["data"])
-                fetched += 1
-            elif isinstance(resp, dict) and resp.get("code") == 1001:
-                _LOGGER.debug("Backfill: no storage data for %s (code 1001)", day)
-            else:
-                _LOGGER.warning("Backfill: %s returned %s", day, resp)
 
         days = await hass.async_add_executor_job(
             storage_archive.read_all_periods, archive_base, eid, "minutely"
@@ -557,7 +649,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     summary_cache["fetched_date"] = date_str
                     _LOGGER.info("Daily summary fetched for %s", date_str)
 
-            result = {"summary": summary_cache["data"], "hourly": hourly, "date": date_str, "solar_active": True}
+            result = {
+                "summary": summary_cache["data"],
+                "summary_date": summary_cache["fetched_date"],
+                "hourly": hourly,
+                "date": date_str,
+                "solar_active": True,
+            }
 
             # ── Inverter energy: fetch once per day at 12:30 ──
             current_time = as_local(now())
@@ -707,9 +805,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     "Removing stale APsystems inverter device %s (no longer reported)",
                     ", ".join(sorted(device_ids)),
                 )
-                device_reg.async_update_device(
-                    device.id, remove_config_entry_id=entry.entry_id
-                )
+                device_reg.async_remove_device(device.id)
 
     # Prune now and on every subsequent coordinator update.
     _prune_stale_inverter_devices()
@@ -819,11 +915,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             target += timedelta(days=1)
 
         async def _run_storage(event):
-            await refresh_storage()
-            await schedule_storage(now())
+            try:
+                await refresh_storage()
+                schedule_storage_retry(1)
+            finally:
+                await schedule_storage(now())
 
         _arm("storage", target, _run_storage)
         _LOGGER.info("Scheduled storage fetch at %s", target)
+
+    def _have_yesterday() -> bool:
+        yesterday = (as_local(now()).date() - timedelta(days=1)).isoformat()
+        return storage_cache["fetched_date"] == yesterday
+
+    @callback
+    def schedule_storage_retry(attempt: int) -> None:
+        """Try again later if the previous day has not come in yet."""
+        if not storage_cache["eid"] or _have_yesterday() or attempt > STORAGE_RETRY_MAX:
+            return
+        # Past the end of any API-limit pause, or the attempt would be wasted.
+        target = max(utcnow() + timedelta(seconds=STORAGE_RETRY_S),
+                     utc_from_timestamp(client.paused_until + 60))
+
+        async def _run_storage_retry(event):
+            if not _have_yesterday():  # the refresh button may have got it since
+                await refresh_storage()
+                schedule_storage_retry(attempt + 1)
+
+        _arm("storage_retry", target, _run_storage_retry)
+        _LOGGER.warning("Yesterday's storage data has not come in; retry %d of %d at %s",
+                        attempt, STORAGE_RETRY_MAX, as_local(target))
 
     # Hourly /storage/latest poll, STORAGE_POLL_MINUTE past every hour.
     # Computed in UTC so DST changes cannot produce a non-existent local time.
@@ -881,10 +1002,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         await schedule_storage_poll(now())
         _LOGGER.info("Hourly storage poll on, at :%02d past each hour", STORAGE_POLL_MINUTE)
 
+    # The other devices link to this one by its registry id (see sensor.py), so
+    # it has to exist before their entities are added.
+    system_device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, data["sid"])},
+        manufacturer="APsystems",
+        name=f"APsystems {data['sid']}",
+    )
+
     # Store everything needed for sensors and button
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
         "client": client,
         "coordinator": coordinator,
+        "system_device_id": system_device.id,
         "refresh_inverter_list": refresh_inverter_list,
         "refresh_inverter_energy": refresh_inverter_energy,
         "refresh_batch_power": refresh_batch_power,
