@@ -159,10 +159,16 @@ async def async_import_days(hass, domain: str, eid: str,
     ids = {t: statistic_id(domain, eid, t) for t in TERMS}
 
     first_start = hour_starts_utc(date.fromisoformat(days[0][0]), tz)[0]
-    before = await get_instance(hass).async_add_executor_job(
-        statistics_during_period, hass, first_start - timedelta(days=60), first_start,
-        set(ids.values()), "hour", None, {"sum"},
-    )
+    # The last 60 days hold the previous row, except after a long interruption:
+    # only then read the whole history. Without it the totals would restart at
+    # zero, which the Energy dashboard shows as a large negative value.
+    for since in (first_start - timedelta(days=60), dt_util.utc_from_timestamp(0)):
+        before = await get_instance(hass).async_add_executor_job(
+            statistics_during_period, hass, since, first_start,
+            set(ids.values()), "hour", None, {"sum"},
+        )
+        if before:
+            break
     running = {t: float((before.get(ids[t]) or [{}])[-1].get("sum") or 0.0) for t in TERMS}
 
     rows: dict[str, list] = {t: [] for t in TERMS}
