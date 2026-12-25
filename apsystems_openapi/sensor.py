@@ -528,6 +528,12 @@ class _APSStorageEntity(APSBaseEntity):
         self._attr_name = name
 
     @property
+    def available(self) -> bool:
+        # CoordinatorEntity goes by the last solar poll, which battery data does
+        # not come from: a failed one must not hide the battery.
+        return self.coordinator.data is not None
+
+    @property
     def device_info(self):
         return {
             "identifiers": {(DOMAIN, f"{self._sid}_storage")},
@@ -666,6 +672,10 @@ class APSApiCallsSensor(APSBaseEntity):
     def __init__(self, coordinator, sid: str, call_count: dict):
         super().__init__(coordinator, sid, "api_calls_month")
         self._call_count = call_count
+
+    @property
+    def available(self) -> bool:
+        return True  # counted locally, so a failed poll does not affect it
 
     @property
     def native_value(self) -> StateType:

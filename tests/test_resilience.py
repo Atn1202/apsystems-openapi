@@ -14,6 +14,7 @@ import custom_components.apsystems_openapi as integration
 from custom_components.apsystems_openapi import storage_archive
 
 SOC = "sensor.battery_state_of_charge"
+CHARGED = "sensor.battery_charged_yesterday"
 TODAY = "sensor.apsystems_s1_today_energy"
 CALLS = "sensor.apsystems_s1_api_calls_this_month"
 
@@ -195,3 +196,14 @@ async def test_hourly_battery_poll_does_not_starve_solar(api, start, go_to):
         when += timedelta(minutes=5)
     assert api.count["latest"] == 14
     assert api.count["hourly"] == pytest.approx(7, abs=1)  # every 2 h
+
+
+async def test_failed_solar_poll_does_not_hide_the_battery(hass, api, start, go_to):
+    await start("2026-07-10T08:58:00Z", poll_pv=True, poll_storage_hourly=True)
+    api.down = {"hourly"}
+    for hour in range(9, 14):
+        await go_to(f"2026-07-10T{hour:02d}:05:01Z")
+    assert hass.states.get(TODAY).state == "unavailable"
+    assert hass.states.get(SOC).state == "55.0"
+    assert hass.states.get(CHARGED).state != "unavailable"
+    assert hass.states.get(CALLS).state != "unavailable"
